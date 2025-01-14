@@ -19,162 +19,220 @@ internal class DbTask
         remoteConnectionStr = remote;
     }
 
-    async Task<Dictionary<DateTime, float>> GetGenerating(DateTime start)
+    private record UploadMonitorType(string MonitorType, string fmt, string equip);
+
+    private static readonly List<UploadMonitorType> UploadList = new()
     {
-        string queryStr = @"SELECT
-        [PointSliceID]
-        ,[UTCDateTime]
-        ,[ActualValue]
-        FROM [JCIHistorianDB].[dbo].[tblActualValueFloat]
-        Where PointSliceID in (624, 626, 628, 630, 632, 634, 636, 638) and 
-            [UTCDateTime] >= @start and [UTCDateTime] < @end
-        Order by UTCDateTime desc";
+        
+        new UploadMonitorType("BurnerTemp", "9F4", "E501"),
+        new UploadMonitorType("OpTemp", "9F3", "E501"),
 
-        using (SqlConnection connection = new SqlConnection(remoteConnectionStr))
+        new UploadMonitorType("SecondTemp", "9F4", "E502"),
+        new UploadMonitorType("EmExit", "9A1", "E502"),
+
+        new UploadMonitorType("BFTemp", "9E4", "A501"),
+        new UploadMonitorType("BFPressDiff", "9D1", "A501"),
+        new UploadMonitorType("BFWeightMod", "9O1", "A501"),
+
+        new UploadMonitorType("WashFlow", "9E8", "A502"),
+        new UploadMonitorType("PH", "9E7", "A502"),
+        new UploadMonitorType("WaterQuantity", "9W1", "A502"),
+        new UploadMonitorType("WashTowerPressDiff", "9D1", "A502"),
+
+        new UploadMonitorType("E37", "E37", "P501"),
+        new UploadMonitorType("E36", "936", "P501"),
+        new UploadMonitorType("F48", "F48", "P501"),
+        new UploadMonitorType("BlowerSpeed", "9R1", "P501"),
+        new UploadMonitorType("WindVolume", "948", "P501"),
+        new UploadMonitorType("A24", "937", "P501"),
+        new UploadMonitorType("A26", "A26", "P501"),
+    };
+
+    public readonly Dictionary<string, Dictionary<string, string>> EquipNoFmtToMonitorTypeMap = new Dictionary<string, Dictionary<string, string>>();
+
+    void InitEquipNoFmtToMonitorTypeMap()
+    {
+        foreach (var upload in UploadList)
         {
-            SqlCommand command = new SqlCommand(queryStr, connection);
-            command.Parameters.AddWithValue("start", start.AddHours(-8));
-            command.Parameters.AddWithValue("end", start.AddHours(17));
-            command.Connection.Open();
-            Dictionary<int, Dictionary<DateTime, float>> pointTimeValueMap = new();
-            var reader = await command.ExecuteReaderAsync();
-            while (reader.Read())
-            {
-                int point = (int)reader["PointSliceID"];
-                DateTime dt = (DateTime)reader["UTCDateTime"];
-                float value = (float)reader["ActualValue"];
-                if (!pointTimeValueMap.ContainsKey(point))
-                    pointTimeValueMap[point] = new();
-
-                pointTimeValueMap[point][dt.AddHours(8)] = value;
-            }
-
-            IEnumerable<List<(DateTime, float)>> pointGeneratingEnumerator = pointTimeValueMap.Select(kvp =>
-            {
-                List<(DateTime dt, float Value)> totalList = kvp.Value.Select(kvp => (kvp.Key, kvp.Value))
-                    .OrderByDescending(t => t.Key).ToList();
-
-                List<(DateTime, float)> generatingList = new();
-                while (totalList.Count >= 2)
-                {
-                    (DateTime dt, float Value) endRecord = totalList[0];
-                    (DateTime dt, float Value) startRecord = totalList[1];
-
-                    if (startRecord.dt.Hour <= 5 || startRecord.dt.Hour >= 19)
-                    {
-                        generatingList.Add((startRecord.dt, 0));
-                    }
-                    else
-                    {
-                        float generatedKWHour = Math.Abs(endRecord.Value - startRecord.Value);
-                        TimeSpan ts = endRecord.dt - startRecord.dt;
-                        float generatedKW = (float)(generatedKWHour / ts.TotalMinutes * 60);
-
-                        generatingList.Add((startRecord.dt, Math.Abs(generatedKW)));
-                    }
-
-                    totalList.RemoveAt(0);
-                }
-
-                return generatingList;
-            });
-            Dictionary<DateTime, float> totalGeneratingMap = new();
-            foreach (List<(DateTime, float)> generatingList in pointGeneratingEnumerator)
-            {
-                foreach (var generating in generatingList)
-                {
-                    if (!totalGeneratingMap.ContainsKey(generating.Item1))
-                        totalGeneratingMap[generating.Item1] = 0;
-
-                    totalGeneratingMap[generating.Item1] += generating.Item2;
-                }
-            }
-
-            return totalGeneratingMap;
+            if (!EquipNoFmtToMonitorTypeMap.ContainsKey(upload.equip))
+                EquipNoFmtToMonitorTypeMap[upload.equip] = new Dictionary<string, string>();
+            EquipNoFmtToMonitorTypeMap[upload.equip][upload.fmt] = upload.MonitorType;
         }
     }
 
-    async Task<Dictionary<DateTime, float>> GetConsuming(DateTime start)
+    async Task<List<(DateTime, List<(string, double)>)>> GetRecords(DateTime start, DateTime end)
     {
         string queryStr = @"SELECT 
-            [PointSliceID],[UTCDateTime],[ActualValue]
-            FROM [JCIHistorianDB].[dbo].[tblActualValueFloat]
-            Where PointSliceID = 239 and [UTCDateTime] >= @start and [UTCDateTime] < @end
-            Order by UTCDateTime desc";
-
-        using (SqlConnection connection = new SqlConnection(remoteConnectionStr))
+      [MTime]
+      ,[EquipNo]
+      ,[Item]
+      ,[Value]
+      ,[Status]
+      ,[UpdTime]
+        FROM [PCMS_3FJS005].[dbo].[Data_Raw]
+        Where MTime = @time and EquipNo in ('A501', 'A502', 'E501', 'E502', 'P501')
+";
+        List<(DateTime, List<(string, double)>)> records = new List<(DateTime, List<(string, double)>)>();
+        var time = start;
+        while (time < end)
         {
-            SqlCommand command = new SqlCommand(queryStr, connection);
-            command.Parameters.AddWithValue("start", start.AddHours(-8));
-            command.Parameters.AddWithValue("end", start.AddHours(17));
-            command.Connection.Open();
-            Dictionary<DateTime, float> consumingMap = new Dictionary<DateTime, float>();
-            var reader = await command.ExecuteReaderAsync();
-            while (reader.Read())
+            await using (SqlConnection connection = new SqlConnection(remoteConnectionStr))
             {
-                DateTime dt = (DateTime)reader["UTCDateTime"];
-                float value = (float)reader["ActualValue"];
-                consumingMap[dt.AddHours(8)] = value;
+            
+                SqlCommand command = new SqlCommand(queryStr, connection);
+                command.Parameters.AddWithValue("time", time);
+                command.Connection.Open();
+
+                var reader = await command.ExecuteReaderAsync();
+                List<(string, double)> mtValues = new List<(string, double)>();
+                while (reader.Read())
+                {
+                    DateTime dt = (DateTime)reader["MTime"];
+                    string equip = (string)reader["EquipNo"];
+                    string fmt = (string)reader["Item"];
+                    double value = (double)reader["Value"];
+                    if (EquipNoFmtToMonitorTypeMap.TryGetValue(equip, out var fmtToMonitorTypeMap) &&
+                        fmtToMonitorTypeMap.TryGetValue(fmt, out var monitorType))
+                    {
+                        mtValues.Add((monitorType, value));
+                    }
+                }
+                await reader.CloseAsync();
+                if(mtValues.Count > 0)
+                    records.Add((time, mtValues));
             }
-
-            return consumingMap;
+            time = time.AddMinutes(1);
         }
+        
+        return records;
     }
 
-    async Task<int> UpsertMinRecord(DateTime dt, double generating, double consuming)
+    
+    async Task<int> UpsertRawRecord((DateTime, List<(string, double)>) record)
     {
         string queryStr = @"
-            UPDATE [dbo].[MinRecord]
-                SET [MonitorID] = 3
-                ,[DateTime] = @dt
-                ,[generating] = @generating
-                ,[storing] = null
-                ,[consuming] = @consuming
-            WHERE [MonitorID] = 3 and [DateTime] = @dt
-            IF(@@ROWCOUNT = 0)
-                BEGIN
-                    INSERT INTO [dbo].[MinRecord]
-                    ([MonitorID], [DateTime], [generating], [storing], [consuming])
-                    VALUES
-                    (3, @dt, @generating, null,@consuming)
-                END";
+INSERT INTO [dbo].[RawData]
+           ([PipeId]
+           ,[CreateDate]
+           ,[UpdateDate]
+           ,[Water]
+           ,[F48]
+           ,[F48_st]
+           ,[F48_baf]
+           ,[A26]
+           ,[A26_st]
+           ,[A26_baf]
+           ,[A24]
+           ,[A24_st]
+           ,[A24_baf]
+           ,[SecondTemp]
+           ,[SecondTemp_st]
+           ,[SecondTemp_baf]
+           ,[BFTemp]
+           ,[BFTemp_st]
+           ,[BFTemp_baf]
+           ,[BFPressDiff]
+           ,[BFPressDiff_st]
+           ,[BFPressDiff_baf]
+           ,[BFWeightMod]
+           ,[BFWeightMod_st]
+           ,[BFWeightMod_baf]
+           ,[WashFlow]
+           ,[WashFlow_st]
+           ,[WashFlow_baf]
+           ,[PH]
+           ,[PH_st]
+           ,[PH_baf]
+           ,[WaterQuantity]
+           ,[WaterQuantity_st]
+           ,[WaterQuantity_baf]
+           ,[BlowerSpeed]
+           ,[BlowerSpeed_st]
+           ,[BlowerSpeed_baf]
+           ,[OpTemp]
+           ,[OpTemp_st]
+           ,[OpTemp_baf]
+           ,[BurnerTemp]
+           ,[BurnerTemp_st]
+           ,[BurnerTemp_baf]
+           ,[EmExit]
+           ,[EmExit_st]
+           ,[EmExit_baf]
+           ,[WashTowerPressDiff]
+           ,[WashTowerPressDiff_st]
+           ,[WashTowerPressDiff_baf]
+           ,[E37]
+           ,[E37_st]
+           ,[E37_baf]
+           ,[WindVolume]
+           ,[WindVolume_st]
+           ,[WindVolume_baf])
+     VALUES
+           (1
+           ,@time
+           ,@time
+           ,11           
+           ,@E36
+           ,@status
+           ,1
+           ,@F48
+           ,@status
+           ,1
+           ,@A26
+           ,@status
+           ,1
+           ,@A24
+           ,@status
+           ,1
+           ,@SecondTemp
+           ,@status
+           ,1
+           ,@BFTemp
+           ,@status
+           ,1
+           ,@BFPressDiff
+           ,@status
+           ,1
+           ,@BFWeightMod
+           ,@status
+           ,1
+           ,@WashFlow
+           ,@status
+           ,1
+           ,@PH
+           ,@status
+           ,1
+           ,@WaterQuantity
+           ,@status
+           ,1
+           ,@BlowerSpeed
+           ,@status
+           ,1
+           ,@OpTemp
+           ,@status
+           ,1
+           ,@BurnerTemp
+           ,@status
+           ,1
+           ,@WashTowerPressDiff
+           ,@status
+           ,1
+           ,@E37
+           ,@status
+           ,1
+           ,@WindVolume
+           ,@status
+           ,1)";
 
-        using (SqlConnection connection = new SqlConnection(localConnectionStr))
+        await using (SqlConnection connection = new SqlConnection(localConnectionStr))
         {
             SqlCommand command = new SqlCommand(queryStr, connection);
-            command.Parameters.AddWithValue("generating", generating > 2000 ? 2000 : generating);
-            command.Parameters.AddWithValue("consuming", consuming > 3382 ? 3382 : consuming);
-            command.Parameters.AddWithValue("dt", dt);
-            command.Connection.Open();
-            return await command.ExecuteNonQueryAsync();
-        }
-    }
-
-    async Task<int> UpsertHourRecord(DateTime dt, double generating, double consuming)
-    {
-        string queryStr = @"
-            UPDATE [dbo].[HourRecord]
-                SET [MonitorID] = 3
-                ,[DateTime] = @dt
-                ,[generating] = @generating
-                ,[storing] = null
-                ,[consuming] = @consuming
-            WHERE [MonitorID] = 3 and [DateTime] = @dt
-            IF(@@ROWCOUNT = 0)
-                BEGIN
-                    INSERT INTO [dbo].[HourRecord]
-                    ([MonitorID], [DateTime], [generating], [storing], [consuming])
-                    VALUES
-                    (3, @dt, @generating, null,@consuming)
-                END";
-        ;
-
-        using (SqlConnection connection = new SqlConnection(localConnectionStr))
-        {
-            SqlCommand command = new SqlCommand(queryStr, connection);
-            command.Parameters.AddWithValue("generating", generating > 2000 ? 2000 : generating);
-            command.Parameters.AddWithValue("consuming", consuming > 3382 ? 3382 : consuming);
-            command.Parameters.AddWithValue("dt", dt);
+            command.Parameters.AddWithValue("status", "10");
+            command.Parameters.AddWithValue("time", record.Item1);
+            foreach (var mtValue in record.Item2)
+            {
+                command.Parameters.AddWithValue(mtValue.Item1, mtValue.Item2);
+            }
             command.Connection.Open();
             return await command.ExecuteNonQueryAsync();
         }
@@ -184,56 +242,22 @@ internal class DbTask
     {
         try
         {
-            DateTime start = now.AddHours(-now.Hour).AddMinutes(-now.Minute)
-                .AddSeconds(-now.Second).AddMilliseconds(-now.Millisecond);
-            var generatingMap = await GetGenerating(start);
-            var consumingMap = await GetConsuming(start);
-            Log.Information("Get data complete generating: {0} consuming: {1}", generatingMap.Count,
-                consumingMap.Count);
+            InitEquipNoFmtToMonitorTypeMap();
 
-            List<(DateTime, float, float)> updateList = new();
-            foreach (var dt in generatingMap.Keys)
+            DateTime start = new DateTime(2025, 1, 14, 5, 11, 0);
+            DateTime end = new DateTime(2025, 1, 14, 7, 58, 0);
+            var records = await GetRecords(start, end);
+            Log.Information("Total records: {0} ", records.Count);
+
+            foreach (var record in records)
             {
-                var generating = generatingMap[dt] > 2000 ? 2000 : generatingMap[dt];
-                var consuming = consumingMap.TryGetValue(dt, out var value) ? 
-                    (value > 3328 ? 3328 : value) : 0;
-                updateList.Add((dt, generating, consuming));
+                Log.Information("Time: {0}, records: {1}", record.Item1, record.Item2.Count);
+                
+                await UpsertRawRecord(record);
             }
-
-            updateList.Sort((a, b) => a.Item1.CompareTo(b.Item1));
-            if (updateList.Count > 0)
-            {
-                foreach (var update in updateList)
-                {
-                    await UpsertMinRecord(update.Item1, update.Item2, update.Item3);
-                }
-
-                var minDt = updateList.First();
-                var maxDt = updateList.Last();
-
-                Log.Information($"{minDt.Item1:g} => {maxDt.Item1:g}: total {updateList.Count} min upserted");
-                for (int i = 0; i < 24; i++)
-                {
-                    DateTime hourStart = start.AddHours(i);
-                    DateTime hourEnd = hourStart.AddHours(1);
-                    if (hourEnd >= DateTime.Now)
-                        continue;
-
-                    var hourList = updateList.Where(t => t.Item1 >= hourStart && t.Item1 < hourEnd).ToList();
-                    if (hourList.Count > 0)
-                    {
-                        double generatingAvg = hourList.Select(t => t.Item2).Average();
-                        double consumingAvg = hourList.Select(t => t.Item3).Average();
-                        await UpsertHourRecord(hourStart, generatingAvg, consumingAvg);
-                    }
-                    else
-                    {
-                        await UpsertHourRecord(hourStart, 0, 0);
-                    }
-                }
-
-                Log.Information($"{start:g} hourRecord upserted");
-            }
+            
+            Log.Information($"Upsert complete");
+            
         }
         catch (Exception ex)
         {
